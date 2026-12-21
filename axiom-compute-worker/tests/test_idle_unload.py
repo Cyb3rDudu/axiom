@@ -327,6 +327,52 @@ def test_job_terminal_event_resets_idle_timer(client, monkeypatch):
     assert due is False, "the terminal job event must have restarted the timer"
 
 
+def test_job_cancel_resets_idle_timer(client):
+    """MUTATION GUARD (review follow-up W1): a POST /v1/jobs/{id}/cancel
+    restarts the idle timer — a cancel → eviction-resubmit cycle must not
+    meet an unloaded stack. Remove the endpoint's _touch() and this test
+    MUST fail. 200 path: a planted non-terminal job flips to cancelled."""
+    from axiom_compute_worker.app import _store_impl
+    from axiom_compute_worker.job_store import Job
+
+    store = _store_impl()
+    j = Job(
+        job_id="cancel-1",
+        idempotency_key="cancel-key",
+        request={"attachment": {}},
+        path=store.work_root / "cancel-1",
+    )
+    store.put(j)  # status accepted → cancellable
+    now = time.monotonic()
+    query_service._last_activity = now - (TIMEOUT + 100.0)  # way overdue
+
+    r = client.post("/v1/jobs/cancel-1/cancel")
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "cancelled"
+
+    due, _ = query_service.idle_unload_due(
+        TIMEOUT, busy=lambda: False, now=time.monotonic() + TIMEOUT / 2.0
+    )
+    assert due is False, "the cancel request must have restarted the timer"
+
+
+def test_job_cancel_unknown_job_resets_idle_timer(client):
+    """MUTATION GUARD (review follow-up W1), 404 path: the cancel touch
+    sits BEFORE the unknown-job early-return, so even a refused cancel is
+    activity. Remove job_cancel's _touch() and this test MUST fail too —
+    pinning the touch's placement, not just its existence."""
+    now = time.monotonic()
+    query_service._last_activity = now - (TIMEOUT + 100.0)  # way overdue
+
+    r = client.post("/v1/jobs/no-such-job/cancel")
+    assert r.status_code == 404, r.text
+
+    due, _ = query_service.idle_unload_due(
+        TIMEOUT, busy=lambda: False, now=time.monotonic() + TIMEOUT / 2.0
+    )
+    assert due is False, "even a 404 cancel must have restarted the timer"
+
+
 # ---------------------------------------------------------------------------
 # Watchdog daemon thread — real-clock smoke (tiny timeout, no long sleeps)
 # ---------------------------------------------------------------------------
@@ -362,6 +408,57 @@ def test_watchdog_thread_unloads_on_real_clock(client, monkeypatch):
         settings.set(old)
 
 
+def _alive_watchdogs():
+    """The currently-alive idle-unload threads (by name)."""
+    return [t for t in threading.enumerate() if t.name == "idle-unload" and t.is_alive()]
+
+
+def test_watchdog_generation_no_accumulation_no_stale_survivor(tmp_path):
+    """Deterministic generation pin (review follow-up S1): back-to-back
+    starts spawn exactly ONE thread; after reset() a fresh start replaces
+    the old thread — no accumulation, no stale survivor holding a dead
+    busy closure. Tolerant polling (3 s deadline) instead of exact sleeps,
+    so a slow CI box cannot flake it."""
+    old = settings.get()
+    settings.set(Settings(work_root=tmp_path / "work", idle_unload_seconds=0.2))
+    try:
+        query_service.reset()  # known generation state
+        # Cross-test hygiene: earlier tests' watchdogs die on their next
+        # wake (≤ one 0.05 s cycle) after this generation bump — wait for a
+        # clean slate so the counts below pin THIS test's threads only.
+        deadline = time.monotonic() + 3.0
+        while _alive_watchdogs() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not _alive_watchdogs(), "stale watchdog survived the generation bump"
+
+        query_service.start_idle_watchdog(busy=lambda: False)
+        query_service.start_idle_watchdog(busy=lambda: False)  # second: no-op
+        first = _alive_watchdogs()
+        assert len(first) == 1, f"double start spawned {len(first)} threads"
+        first_thread = first[0]
+
+        # reset() bumps the generation: the parked first thread exits on
+        # its next wake (0.05 s cycle), and a new start owns the process.
+        query_service.reset()
+        query_service.start_idle_watchdog(busy=lambda: False)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if not first_thread.is_alive():
+                break
+            time.sleep(0.02)
+        alive = _alive_watchdogs()
+        assert len(alive) == 1, (
+            f"expected exactly one live watchdog after reset+restart, "
+            f"got {len(alive)} (old thread alive: {first_thread.is_alive()})"
+        )
+        assert alive[0] is not first_thread, (
+            "the survivor must be the new-generation thread, not the stale one"
+        )
+    finally:
+        query_service.reset()
+        settings.set(old)
+
+
 def test_watchdog_busy_wiring_keeps_models_warm(tmp_path, monkeypatch):
     """The LIFESPAN's production wiring (review W2): busy resolves the
     LIVE store (_store_impl().busy()) — with a running job planted in the
@@ -375,8 +472,23 @@ def test_watchdog_busy_wiring_keeps_models_warm(tmp_path, monkeypatch):
     old = settings.get()
     settings.set(Settings(work_root=tmp_path / "work", idle_unload_seconds=0.3))
     query_service.reset()  # stale watchdog threads die on their next wake
+    # Cross-test hygiene (same as the generation test): earlier tests'
+    # watchdogs die within one ~0.05 s wake of the generation bump — wait
+    # for a clean slate so the spawn pin below asserts THIS lifespan's
+    # thread, never a leftover from a previous test.
+    deadline = time.monotonic() + 3.0
+    while _alive_watchdogs() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not _alive_watchdogs(), "stale watchdog survived the generation bump"
     try:
         with TestClient(app):  # lifespan: spawns the real watchdog wiring
+            # Pin the SPAWN itself (review follow-up W2): comment out the
+            # start_idle_watchdog call in the lifespan and this fails — the
+            # busy-wiring loop below must not pass on a never-started thread.
+            assert any(
+                t.name == "idle-unload" and t.is_alive()
+                for t in threading.enumerate()
+            ), "lifespan must spawn the idle-unload watchdog when the knob is set"
             assert query_service.get_query_embedder() is not None
             assert query_service.get_query_reranker() is not None
             store = _store_impl()  # rebuilt against this test's work root
