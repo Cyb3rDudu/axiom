@@ -383,7 +383,11 @@ def _idle_watchdog_loop(busy: Callable[[], bool], generation: int) -> None:
     while generation == _watchdog_generation:
         timeout = settings.get().idle_unload_seconds
         if timeout <= 0:
-            time.sleep(5.0)  # knob off: park cheap, re-read next cycle
+            # knob off: park cheap, re-read next cycle. 1 s (not 5) so a
+            # generation bump (reset) is noticed within one short wait —
+            # the park branch is effectively test-only (production knobs
+            # are static), the shorter cycle costs nothing real.
+            time.sleep(1.0)
             continue
         time.sleep(min(5.0, max(0.05, timeout / 10.0)))
         if generation != _watchdog_generation:
