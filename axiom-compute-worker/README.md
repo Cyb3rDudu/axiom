@@ -63,20 +63,35 @@ ALLOW_REFERENCE_FALLBACK=1           # compute=real opt-out: degrade to the refe
 With `AXIOM_WORKER_IDLE_UNLOAD_SECS=N` (N > 0) a daemon watchdog drops the
 resident query models (bge-m3 embedder + reranker) and flushes the CUDA/MPS
 cache once the worker has been quiet for N seconds — the process stays alive,
-no restart, no supervisor. The next `/v1/embed` or `/v1/rerank` lazy-reloads
-(~30 s cold on the real backend; that first-load latency shows in the log).
-Use case: carrier-style shared GPUs where idle workers must not pin VRAM.
+no restart, no supervisor. The first `/v1/embed` or `/v1/rerank` after an
+unload pays the cold model load (tens of seconds, backend-dependent; that
+first-load latency shows in the log). Use case: carrier-style shared GPUs
+where idle workers must not pin VRAM.
 
 Mixed-mode policy (local ingest + local rerank on one GPU): the idle window
-counts only QUIET time. Every `/v1/process` submission and every terminal job
-event restart the timer, and while any job is `accepted`/`running` the unload
-never fires — a busy ingest wave never unloads the query stack mid-wave. The
-quiet window opens at the wave's end, not at its start.
+counts only QUIET time. Query requests, `/v1/process` submissions (even ones
+later rejected by source validation), job cancels and terminal compute
+events restart the timer, and while any job is `accepted`/`running` the
+unload never fires — a busy ingest wave never unloads the query stack
+mid-wave. The quiet window opens at the wave's end, not at its start.
 
 Default `0` = off: no watchdog thread exists at all, deployments without the
 env var behave exactly as before. `/v1/capabilities` → `idle_unload` exposes
 the knob state, the actual per-model load state, and `idle_seconds` since the
 last activity, so operators can verify the mechanism without GPU introspection.
+
+Operator evidence — the log lines an unload emits (grep-able):
+
+- `query embedder dropped (idle 600s >= 600s) — next request lazy-reloads`
+- `query reranker dropped (idle 600s >= 600s) — next request lazy-reloads`
+- `query models idle-unloaded after 600s quiet (timeout 600s) — process alive, next request lazy-reloads`
+
+**Known limitation (#402):** on runners claimed by the dispatcher, enabling
+the knob interacts with the #264 readiness gate — after an unload the runner
+honestly reports `models_warmed=false`, and the dispatcher then reads it as
+"warming" and defers all claims until a query re-warms the stack. Fix the
+gate dispatcher-side (#402) before enabling the knob on dispatcher-claimed
+runners.
 
 ## Tests
 

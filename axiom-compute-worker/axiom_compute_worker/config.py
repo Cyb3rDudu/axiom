@@ -1,6 +1,8 @@
 """Processor runner configuration (env-driven, loopback-first).
 
-All env vars use the ``AXIOM_PROCESSOR_`` prefix (work order §11).
+All env vars use the ``AXIOM_PROCESSOR_`` prefix (work order §11); the one
+deliberate exception is #401's ``AXIOM_WORKER_IDLE_UNLOAD_SECS`` (name
+mandated by the #401 DoD).
 """
 
 from __future__ import annotations
@@ -64,9 +66,10 @@ class Settings:
     # #401 idle unload: after this many quiet seconds (no embed/rerank/job
     # activity, no warmup in flight) the resident query models (embedder +
     # reranker) are dropped and the device cache flushed; the process stays
-    # alive and the next request lazy-reloads (~30 s cold on the real
-    # backend — accepted per #401). Default 0 = off — existing deployments
-    # (christine, halo) keep today's behavior until the env is set.
+    # alive and the next request lazy-reloads, paying the cold model load
+    # (tens of seconds, backend-dependent — accepted per #401). Default
+    # 0 = off — existing deployments (christine, halo) keep today's
+    # behavior until the env is set.
     idle_unload_seconds: float = 0.0
 
     @property
@@ -137,7 +140,8 @@ def assert_credential_free_env() -> None:
             "credential variables present in the compute-worker environment: "
             + ", ".join(present)
             + " — the worker is credential-free by contract (#316); feed only "
-            "AXIOM_PROCESSOR_* vars (see config.py). Values are never printed: "
+            "AXIOM_PROCESSOR_* vars — and the #401 AXIOM_WORKER_IDLE_UNLOAD_SECS "
+            "knob — (see config.py). Values are never printed: "
             "remove the variables from the worker's service environment."
         )
 

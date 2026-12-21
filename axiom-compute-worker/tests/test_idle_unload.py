@@ -233,6 +233,47 @@ def test_embed_request_resets_idle_timer(client):
     assert due is False, "the request must have restarted the idle timer"
 
 
+def test_process_submission_touches_activity(client):
+    """MUTATION GUARD (review W1): a POST /v1/process that is REJECTED by
+    source validation (422) still restarts the idle timer — the submission
+    itself is activity (anti-thrash: a dispatcher poll-wave must never meet
+    an unloading worker), not only the accepted path. Remove the endpoint's
+    _touch() and this test MUST fail."""
+    now = time.monotonic()
+    query_service._last_activity = now - (TIMEOUT + 100.0)  # way overdue
+    payload = {
+        "contract_version": CONTRACT_VERSION,
+        "job_id": "job-rejected",
+        "idempotency_key": "key-rejected",
+        "source": {"type": "zotero", "source_id": "src-1", "server_id": "srv"},
+        "document": {
+            "document_id": "doc-1",
+            "zotero_key": "ZK",
+            "zotero_version": 1,
+            "metadata_snapshot": {"itemType": "book", "title": "X"},
+        },
+        "attachment": {
+            "attachment_id": "att-1",
+            "zotero_key": "AK",
+            "zotero_version": 1,
+            "content_type": "application/pdf",
+            "filename": "book.pdf",
+            # Outside the (empty) allowed roots: the request dies at source
+            # validation — schema-valid, still refused.
+            "local_path": "/nowhere/allowed/book.pdf",
+            "content_hash": "0" * 64,
+            "size_bytes": 10,
+            "mtime_ms": 0,
+        },
+    }
+    r = client.post("/v1/process", json=payload)
+    assert r.status_code == 422, r.text  # refused — but it WAS activity
+    due, _ = query_service.idle_unload_due(
+        TIMEOUT, busy=lambda: False, now=time.monotonic() + TIMEOUT / 2.0
+    )
+    assert due is False, "the /v1/process submission must have restarted the timer"
+
+
 def test_rerank_request_resets_idle_timer(client):
     """Same reset guarantee for /v1/rerank (symmetric one-line _touch)."""
     now = time.monotonic()
@@ -318,6 +359,47 @@ def test_watchdog_thread_unloads_on_real_clock(client, monkeypatch):
             "watchdog thread did not unload within its deadline"
         )
     finally:
+        settings.set(old)
+
+
+def test_watchdog_busy_wiring_keeps_models_warm(tmp_path, monkeypatch):
+    """The LIFESPAN's production wiring (review W2): busy resolves the
+    LIVE store (_store_impl().busy()) — with a running job planted in the
+    app's real store, both query models stay resident past the idle
+    deadline. The knob is set BEFORE startup so the lifespan spawns the
+    thread with the production closure, not a test stand-in."""
+    from axiom_compute_worker.app import _store_impl
+    from axiom_compute_worker.job_store import Job
+
+    monkeypatch.setattr(query_service, "_flush_device_cache", lambda: True)
+    old = settings.get()
+    settings.set(Settings(work_root=tmp_path / "work", idle_unload_seconds=0.3))
+    query_service.reset()  # stale watchdog threads die on their next wake
+    try:
+        with TestClient(app):  # lifespan: spawns the real watchdog wiring
+            assert query_service.get_query_embedder() is not None
+            assert query_service.get_query_reranker() is not None
+            store = _store_impl()  # rebuilt against this test's work root
+            j = Job(
+                job_id="busy-1",
+                idempotency_key="busy-key",
+                request={"attachment": {}},
+                path=store.work_root / "busy-1",
+            )
+            store.put(j)
+            j.status = "running"
+            assert store.busy() is True
+            deadline = time.monotonic() + 5.0  # >> the 0.3 s idle deadline
+            while time.monotonic() < deadline:
+                st = query_service.stats()
+                if not (st["embedder_warm"] and st["reranker_warm"]):
+                    break
+                time.sleep(0.05)
+            st = query_service.stats()
+            assert st["embedder_warm"] is True, "busy job: embedder must stay resident"
+            assert st["reranker_warm"] is True, "busy job: reranker must stay resident"
+    finally:
+        query_service.reset()
         settings.set(old)
 
 

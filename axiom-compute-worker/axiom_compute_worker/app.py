@@ -923,6 +923,8 @@ def job_artifact(job_id: str, artifact_ref: str) -> Response:
 def job_cancel(job_id: str) -> dict[str, Any]:
     store = _store_impl()
     job = store.get(job_id)
+    # #401: a cancel is activity — the idle timer restarts (a cancel → eviction resubmit must not meet an unloaded stack).
+    query_service._touch()
     if job is None:
         raise HTTPException(status_code=404, detail=f"unknown job {job_id}")
 
