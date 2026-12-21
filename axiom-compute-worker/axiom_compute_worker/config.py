@@ -61,6 +61,13 @@ class Settings:
     # with bounded exponential backoff before being counted as lost.
     image_caption_retries: int = 3
     image_caption_backoff_base_seconds: float = 1.0
+    # #401 idle unload: after this many quiet seconds (no embed/rerank/job
+    # activity, no warmup in flight) the resident query models (embedder +
+    # reranker) are dropped and the device cache flushed; the process stays
+    # alive and the next request lazy-reloads (~30 s cold on the real
+    # backend — accepted per #401). Default 0 = off — existing deployments
+    # (christine, halo) keep today's behavior until the env is set.
+    idle_unload_seconds: float = 0.0
 
     @property
     def bind(self) -> tuple[str, int]:
@@ -171,6 +178,9 @@ def load_settings() -> Settings:
         ),
         image_caption_backoff_base_seconds=_env_float(
             "AXIOM_PROCESSOR_IMAGE_CAPTION_BACKOFF_SECONDS", 1.0
+        ),
+        idle_unload_seconds=max(
+            0.0, _env_float("AXIOM_WORKER_IDLE_UNLOAD_SECS", 0.0)
         ),
     )
 
