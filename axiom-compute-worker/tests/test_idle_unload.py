@@ -592,6 +592,7 @@ def test_stale_generation_mid_sleep_never_unloads(tmp_path):
         deadline = time.monotonic() + 3.0
         while _alive_watchdogs() and time.monotonic() < deadline:
             time.sleep(0.02)  # hygiene: no stale threads from earlier tests
+        assert not _alive_watchdogs(), "stale watchdog survived the generation bump"
 
         query_service.start_idle_watchdog(busy=lambda: False)
         query_service.get_query_embedder()
@@ -603,8 +604,9 @@ def test_stale_generation_mid_sleep_never_unloads(tmp_path):
         query_service._watchdog_generation += 1
 
         # The stale thread wakes (≤ one 0.1 s cycle), rechecks, exits —
-        # without acting. Give it several cycles, then require warmth.
-        deadline = time.monotonic() + 1.0
+        # without acting. 3 s deadline (sibling convention) leaves ~10
+        # cycles of slack even on an oversubscribed CI box.
+        deadline = time.monotonic() + 3.0
         while _alive_watchdogs() and time.monotonic() < deadline:
             time.sleep(0.02)
         assert not _alive_watchdogs(), "stale thread should have exited"
