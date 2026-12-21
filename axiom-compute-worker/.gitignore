@@ -13,3 +13,4 @@ build/
 # Laufzeit-Artefakte (Logs, Backups, scratch).
 runs/
 *.log
+.venv.broken
