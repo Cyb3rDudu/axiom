@@ -141,6 +141,23 @@ def test_idle_below_threshold_not_due(client):
     assert due is False
 
 
+def test_warmup_completion_resets_idle_timer(client):
+    """MUTATION GUARD (review round): warmup load time must not count
+    against the idle window — _warmup_worker's finally touches, or a
+    ~90 s preload eats most of a 600 s timeout and the freshly warmed
+    stack is unloaded at the first watchdog tick while the log claims
+    "idle 600s". Remove the _touch() in _warmup_worker and this test
+    MUST fail."""
+    now = time.monotonic()
+    query_service._last_activity = now - (TIMEOUT + 100.0)  # way overdue
+    query_service._warmup_worker()  # reference stubs: instant "preload"
+    assert query_service.warmup_status()["warmup_finished"] is True
+    due, _ = query_service.idle_unload_due(
+        TIMEOUT, busy=lambda: False, now=time.monotonic() + TIMEOUT / 2.0
+    )
+    assert due is False, "warmup completion must have restarted the idle timer"
+
+
 # ---------------------------------------------------------------------------
 # MUTATION GUARD 1 — busy job blocks the unload
 # ---------------------------------------------------------------------------

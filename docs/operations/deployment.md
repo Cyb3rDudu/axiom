@@ -310,6 +310,7 @@ the runner unambiguously.
 | `AXIOM_PROCESSOR_WORK_ROOT` | `/tmp/axiom_processor_work` | Temporary job state |
 | `AXIOM_PROCESSOR_ALLOWED_SOURCE_ROOTS` | — | Local host paths the runner may read |
 | `AXIOM_PROCESSOR_RESULT_RETENTION` | `3600` | Seconds before unacked results expire |
+| `AXIOM_WORKER_IDLE_UNLOAD_SECS` | `0` | #401: idle seconds before the query models unload (0 = off); mixed-mode policy and the #402 dispatcher caveat in the [Configuration table](../developer-guide/configuration.md) |
 
 ## Mass processing with the remote runner
 

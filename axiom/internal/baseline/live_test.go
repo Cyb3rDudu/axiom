@@ -193,5 +193,12 @@ func TestLiveGoldenCapabilities(t *testing.T) {
 	if code := httpJSON(t, "GET", runnerBase()+"/v1/capabilities", nil, &caps); code != 200 {
 		t.Fatalf("capabilities status %d", code)
 	}
+	// #401 (additive): the idle_unload observability dict carries
+	// idle_seconds — a live-varying float that can never be byte-pinned
+	// in a frozen fixture (the golden-baseline determinism self-check
+	// would fail run over run). Masked the same way as health's readiness
+	// (F05): the field is witnessed by the runner's own suite
+	// (tests/test_idle_unload.py::test_capabilities_expose_idle_state).
+	delete(caps, "idle_unload")
 	goldenCompare(t, "capabilities.json", caps)
 }

@@ -191,6 +191,11 @@ def _warmup_worker() -> None:
         _warmup_failed = True
         log.exception("query model warmup failed — first request will lazy-load")
     finally:
+        # #401: the preload itself is activity — a ~90 s warmup must not
+        # burn most of the idle window, or the freshly warmed stack is
+        # unloaded at the first watchdog tick with the log claiming
+        # "idle 600s" (review round: warmup clock reset).
+        _touch()
         _warmup_event.set()
 
 
@@ -302,7 +307,7 @@ def idle_unload_due(
     return True, idle
 
 
-def _flush_device_cache() -> bool:
+def _flush_device_cache() -> None:
     """Best-effort CUDA/MPS cache flush for the unload path (#401): the
     singleton drop releases the python objects, but the torch allocator
     hands VRAM back only via empty_cache (compute_core.devices, cuda and
@@ -311,9 +316,8 @@ def _flush_device_cache() -> bool:
     try:
         from .compute_core.devices import empty_cache
     except ImportError:
-        return False
+        return
     empty_cache()
-    return True
 
 
 def _unload_query_models(idle: float, timeout: float) -> None:
@@ -324,11 +328,14 @@ def _unload_query_models(idle: float, timeout: float) -> None:
     individually; a concurrent lazy-load interleaving between them is
     harmless (that request reloads, the next idle cycle drops again —
     idempotent, no deadlock on _lock)."""
-    drop_query_embedder(f"idle {idle:.0f}s >= {timeout:.0f}s")
-    drop_query_reranker(f"idle {idle:.0f}s >= {timeout:.0f}s")
-    _flush_device_cache()
+    drop_query_embedder(f"idle {idle:.1f}s >= {timeout:g}s")
+    drop_query_reranker(f"idle {idle:.1f}s >= {timeout:g}s")
+    try:
+        _flush_device_cache()
+    except Exception:  # the weights are already dropped; the flush is best-effort
+        log.exception("device cache flush after idle unload failed")
     log.info(
-        "query models idle-unloaded after %.0fs quiet (timeout %.0fs) — "
+        "query models idle-unloaded after %.1fs quiet (timeout %gs) — "
         "process alive, next request lazy-reloads",
         idle,
         timeout,
@@ -353,12 +360,20 @@ def start_idle_watchdog(busy: Callable[[], bool]) -> None:
             return
         _watchdog_started = True
         generation = _watchdog_generation
-    threading.Thread(
-        target=_idle_watchdog_loop,
-        args=(busy, generation),
-        daemon=True,
-        name="idle-unload",
-    ).start()
+    try:
+        threading.Thread(
+            target=_idle_watchdog_loop,
+            args=(busy, generation),
+            daemon=True,
+            name="idle-unload",
+        ).start()
+    except Exception:
+        # A failed spawn must not disable the watchdog for the whole
+        # process lifetime (the flag would block every later start), and
+        # must not take the server down — the knob is an optimization.
+        with _lock:
+            _watchdog_started = False
+        log.exception("idle-unload watchdog thread failed to start")
 
 
 def _idle_watchdog_loop(busy: Callable[[], bool], generation: int) -> None:
@@ -371,6 +386,11 @@ def _idle_watchdog_loop(busy: Callable[[], bool], generation: int) -> None:
             time.sleep(5.0)  # knob off: park cheap, re-read next cycle
             continue
         time.sleep(min(5.0, max(0.05, timeout / 10.0)))
+        if generation != _watchdog_generation:
+            # A reset() landed mid-sleep: this thread is stale — never
+            # evaluate (let alone unload) with the old generation's busy
+            # closure and an aged clock (review round: post-sleep recheck).
+            continue
         try:
             due, idle = idle_unload_due(timeout, busy)
             if due and (_embedder is not None or _reranker is not None):
