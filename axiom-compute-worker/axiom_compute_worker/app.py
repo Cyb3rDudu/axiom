@@ -999,11 +999,6 @@ def embed_queries(body: EmbedRequest) -> EmbedResponse:
     # #216: wait out the startup warmup so the FIRST real request is served
     # warm (no ~90s cold load in-band). No-op when no warmup is in scope.
     query_service.await_warmup()
-    # #401: the request itself is activity — the idle timer restarts.
-    # Placed AFTER the guards: only a request that clears validation
-    # counts as query activity (unlike /v1/process, which touches
-    # pre-validation — see its comment there).
-    query_service._touch()
     s = settings.get()
     cap = s.max_query_texts
     limit = cap if body.max_texts is None else body.max_texts
@@ -1022,6 +1017,10 @@ def embed_queries(body: EmbedRequest) -> EmbedResponse:
             f"{len(body.texts)} texts exceed the limit {limit}",
         )
 
+    # #401: activity ONLY after every guard cleared — a guard-rejected
+    # junk request must not pin VRAM (unlike /v1/process, which touches
+    # pre-validation by design — see its comment there).
+    query_service._touch()
     sparse_maps = None
     embedder = query_service.get_query_embedder()
     try:
@@ -1081,9 +1080,6 @@ def rerank_texts(body: RerankRequest) -> RerankResponse:
     # #216: same as /v1/embed — block on the background preload so the first
     # real rerank is warm.
     query_service.await_warmup()
-    # #401: same placement as /v1/embed — activity only after validation
-    # (a guard-rejected junk request must not pin VRAM).
-    query_service._touch()
     s = settings.get()
     if not body.query.strip():
         raise _query_reject("RERANK_QUERY_EMPTY", "query must not be blank")
@@ -1098,6 +1094,10 @@ def rerank_texts(body: RerankRequest) -> RerankResponse:
         )
     if body.top_n < 1:
         raise _query_reject("RERANK_TOP_N_INVALID", "top_n must be >= 1")
+
+    # #401: same placement as /v1/embed — activity only after every guard
+    # cleared (a guard-rejected junk request must not pin VRAM).
+    query_service._touch()
 
     # Archive semantics: top_n slices the ranking (results[:top_n]) — a
     # top_n above len(texts) returns everything instead of 422ing the

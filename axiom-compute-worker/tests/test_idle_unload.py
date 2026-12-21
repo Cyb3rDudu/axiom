@@ -83,6 +83,10 @@ def test_knob_default_off_and_env_parse(monkeypatch):
     assert load_settings().idle_unload_seconds == 0.0
     monkeypatch.setenv("AXIOM_WORKER_IDLE_UNLOAD_SECS", "-5")
     assert load_settings().idle_unload_seconds == 0.0
+    monkeypatch.setenv("AXIOM_WORKER_IDLE_UNLOAD_SECS", "nan")
+    assert load_settings().idle_unload_seconds == 0.0
+    monkeypatch.setenv("AXIOM_WORKER_IDLE_UNLOAD_SECS", "inf")
+    assert load_settings().idle_unload_seconds == 0.0  # an operator typo must disable, never wedge
 
 
 def test_watchdog_spawns_no_thread_when_knob_off(tmp_path):
@@ -311,6 +315,34 @@ def test_rerank_request_resets_idle_timer(client):
     assert due is False
 
 
+def test_rejected_query_request_is_not_activity(client):
+    """PLACEMENT PIN (review round 3): the embed/rerank _touch() sits
+    AFTER every field guard — a guard-rejected junk request must NOT
+    restart the idle timer (a flood of schema-valid junk must not pin
+    VRAM). Contrast: /v1/process touches pre-validation by design.
+    Moving the touch above the guards makes this test fail."""
+    for path, junk in (
+        ("/v1/embed", {"contract_version": CONTRACT_VERSION, "texts": ["   "]}),
+        (
+            "/v1/rerank",
+            {
+                "contract_version": CONTRACT_VERSION,
+                "query": "  ",
+                "texts": ["x"],
+                "top_n": 1,
+            },
+        ),
+    ):
+        now = time.monotonic()
+        query_service._last_activity = now - (TIMEOUT + 100.0)  # way overdue
+        r = client.post(path, json=junk)
+        assert r.status_code == 422, r.text
+        due, _ = query_service.idle_unload_due(
+            TIMEOUT, busy=lambda: False, now=time.monotonic()
+        )
+        assert due is True, f"{path}: a rejected request must not touch"
+
+
 def test_job_terminal_event_resets_idle_timer(client, monkeypatch):
     """The job lifecycle mark: a terminal job event restarts the idle
     window (the wave's END opens the quiet window — no mid-wave unload in
@@ -474,6 +506,64 @@ def test_watchdog_generation_no_accumulation_no_stale_survivor(tmp_path):
     finally:
         query_service.reset()
         settings.set(old)
+
+
+def test_watchdog_spawn_failure_is_recoverable(tmp_path, monkeypatch):
+    """HARDENING PIN (review round 3): a failing thread spawn must not
+    raise, must not leave _watchdog_started wedged True (that would
+    silently disable the idle unload for the whole process), and a
+    later start must recover. Remove the try/except around Thread.start
+    and this test MUST fail."""
+
+    class _FailingThread:
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    old = settings.get()
+    settings.set(Settings(work_root=tmp_path / "work", idle_unload_seconds=0.2))
+    try:
+        query_service.reset()
+        monkeypatch.setattr(query_service.threading, "Thread", _FailingThread)
+        query_service.start_idle_watchdog(busy=lambda: False)  # must not raise
+        assert query_service._watchdog_started is False, (
+            "a failed spawn must clear the flag so a later start can retry"
+        )
+        monkeypatch.undo()  # real Thread back
+        query_service.start_idle_watchdog(busy=lambda: False)
+        assert query_service._watchdog_started is True, (
+            "retry after spawn failure must own the watchdog slot"
+        )
+        deadline = time.monotonic() + 3.0
+        while not _alive_watchdogs() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        # >= 1, not == 1: an earlier test's parked thread may need up to
+        # one 5 s park window to notice its stale generation — the
+        # exactly-one invariant is pinned by the generation test with its
+        # own hygiene wait.
+        assert _alive_watchdogs(), "retry after spawn failure must spawn"
+    finally:
+        query_service.reset()
+        settings.set(old)
+
+
+def test_unload_survives_flush_failure(client, monkeypatch):
+    """HARDENING PIN (review round 3): a raising empty_cache must not
+    swallow the unload — the weights are already dropped and the summary
+    line still emits. Remove the try/except around _flush_device_cache
+    and this test MUST fail (the ZeroDivisionError propagates)."""
+
+    def _boom():
+        raise ZeroDivisionError("flush exploded")
+
+    monkeypatch.setattr(query_service, "_flush_device_cache", _boom)
+    assert query_service.get_query_embedder() is not None
+    assert query_service.get_query_reranker() is not None
+    query_service._unload_query_models(TIMEOUT, TIMEOUT)  # must not raise
+    st = query_service.stats()
+    assert st["embedder_warm"] is False and st["reranker_warm"] is False
 
 
 def test_watchdog_busy_wiring_keeps_models_warm(tmp_path, monkeypatch):

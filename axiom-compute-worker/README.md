@@ -82,9 +82,9 @@ last activity, so operators can verify the mechanism without GPU introspection.
 
 Operator evidence — the log lines an unload emits (grep-able):
 
-- `query embedder dropped (idle 600s >= 600s) — next request lazy-reloads`
-- `query reranker dropped (idle 600s >= 600s) — next request lazy-reloads`
-- `query models idle-unloaded after 600s quiet (timeout 600s) — process alive, next request lazy-reloads`
+- `query embedder dropped (idle 600.0s >= 600s) — next request lazy-reloads`
+- `query reranker dropped (idle 600.0s >= 600s) — next request lazy-reloads`
+- `query models idle-unloaded after 600.0s quiet (timeout 600s) — process alive, next request lazy-reloads`
 
 **Known limitation (#402):** on runners claimed by the dispatcher, enabling
 the knob interacts with the #264 readiness gate — after an unload the runner

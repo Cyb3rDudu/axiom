@@ -183,8 +183,12 @@ def load_settings() -> Settings:
         image_caption_backoff_base_seconds=_env_float(
             "AXIOM_PROCESSOR_IMAGE_CAPTION_BACKOFF_SECONDS", 1.0
         ),
-        idle_unload_seconds=max(
-            0.0, _env_float("AXIOM_WORKER_IDLE_UNLOAD_SECS", 0.0)
+        idle_unload_seconds=(
+            # clamp garbage/negative/nan/inf to off — an operator typo must
+            # disable the knob, never wedge the watchdog at a bogus timeout
+            (lambda v: v if v > 0 and v != float("inf") else 0.0)(
+                _env_float("AXIOM_WORKER_IDLE_UNLOAD_SECS", 0.0)
+            )
         ),
     )
 
