@@ -77,6 +77,10 @@ async def lifespan(app: FastAPI):
     # ticks expired results away per AXIOM_PROCESSOR_RESULT_RETENTION.
     _scheduler().start()
     _ensure_prune_timer()
+    # #401: the idle-unload watchdog (no-op parking loop until
+    # AXIOM_WORKER_IDLE_UNLOAD_SECS is set). Late-bound busy: resolves the
+    # live store per check, so it follows test-rebuilt stores too.
+    query_service.start_idle_watchdog(busy=lambda: _store_impl().busy())
     yield
     # No shutdown teardown: the warm singletons are process-lifetime by design.
 
@@ -206,6 +210,10 @@ def _capabilities() -> Capabilities:
         roles=list(WORKER_ROLES),
         instance=socket.gethostname(),
         deprecations=deprecations.counts(),
+        # #401 idle-unload observability: knob state, actual per-model load
+        # state, and seconds since the last activity mark — operators verify
+        # the mechanism from outside without GPU introspection.
+        idle_unload=query_service.idle_status(),
     )
 
 
@@ -609,6 +617,10 @@ def _run_compute(runtime: JobRuntime) -> None:
         _store_impl().set_error(
             job, "INTERNAL_ERROR", str(exc), retryable=True, stage="convert"
         )
+    finally:
+        # #401: a terminal job event is activity — the idle window starts at
+        # the WAVE's end, so a following job never hits a mid-wave unload.
+        query_service._touch()
 
 
 # --- endpoints -----------------------------------------------------------
@@ -701,6 +713,9 @@ def _adopt_requested_job_id(job: Job, requested_id: str) -> str | None:
 
 @app.post("/v1/process", status_code=202)
 def process(body: ProcessRequest) -> dict[str, Any]:
+    # #401: an incoming /v1/process is activity — the idle timer restarts
+    # (anti-thrash: a chain-poll wave must not meet an unloading worker).
+    query_service._touch()
     # Plain def (not async): source validation may download tens of MB
     # synchronously — the event loop must never block on it.
     store = _store_impl()
@@ -982,6 +997,8 @@ def embed_queries(body: EmbedRequest) -> EmbedResponse:
     # #216: wait out the startup warmup so the FIRST real request is served
     # warm (no ~90s cold load in-band). No-op when no warmup is in scope.
     query_service.await_warmup()
+    # #401: the request itself is activity — the idle timer restarts.
+    query_service._touch()
     s = settings.get()
     cap = s.max_query_texts
     limit = cap if body.max_texts is None else body.max_texts
@@ -1059,6 +1076,8 @@ def rerank_texts(body: RerankRequest) -> RerankResponse:
     # #216: same as /v1/embed — block on the background preload so the first
     # real rerank is warm.
     query_service.await_warmup()
+    # #401: the request itself is activity — the idle timer restarts.
+    query_service._touch()
     s = settings.get()
     if not body.query.strip():
         raise _query_reject("RERANK_QUERY_EMPTY", "query must not be blank")

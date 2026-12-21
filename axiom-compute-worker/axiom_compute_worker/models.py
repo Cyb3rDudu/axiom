@@ -258,3 +258,7 @@ class Capabilities(BaseModel):
     roles: list[str]
     instance: str
     deprecations: dict[str, int] = Field(default_factory=dict)
+    # #401 idle-unload observability: knob state (enabled/timeout), actual
+    # per-model load state, and seconds since the last query/job activity.
+    # Additive — consumers that don't know it ignore it.
+    idle_unload: dict[str, Any] = Field(default_factory=dict)
