@@ -36,6 +36,7 @@ _reranker_loads = 0
 # rationale as warmup_status below).
 _last_activity = time.monotonic()
 _watchdog_started = False
+_watchdog_generation = 0
 
 # #216 cold-start warmup: preload both query models at startup so the first
 # real embed/rerank request is already warm. state one per process:
@@ -317,11 +318,12 @@ def _flush_device_cache() -> bool:
 
 def _unload_query_models(idle: float, timeout: float) -> None:
     """#401: drop both query singletons + flush the device cache; the
-    process stays alive. The next request lazy-reloads (~30 s cold on the
-    real backend — accepted per #401, the lazy-load path already handles
-    it). The two drops lock individually; a concurrent lazy-load
-    interleaving between them is harmless (that request reloads, the next
-    idle cycle drops again — idempotent, no deadlock on _lock)."""
+    process stays alive. The first request after an unload pays the cold
+    model load (tens of seconds, backend-dependent; accepted per #401,
+    the lazy-load path already handles it). The two drops lock
+    individually; a concurrent lazy-load interleaving between them is
+    harmless (that request reloads, the next idle cycle drops again —
+    idempotent, no deadlock on _lock)."""
     drop_query_embedder(f"idle {idle:.0f}s >= {timeout:.0f}s")
     drop_query_reranker(f"idle {idle:.0f}s >= {timeout:.0f}s")
     _flush_device_cache()
@@ -340,7 +342,9 @@ def start_idle_watchdog(busy: Callable[[], bool]) -> None:
     off = unchanged behavior). The busy callable is resolved per check
     (late-bound), so it follows the live store even when tests rebuild
     it. Idempotent: one thread per process; the loop re-reads the timeout
-    each cycle and parks cheaply if the knob ever reads 0."""
+    each cycle and parks cheaply if the knob ever reads 0. reset() (tests)
+    bumps the generation — the parked thread exits on its next wake, so a
+    later test never shares a watchdog holding a stale busy closure."""
     if settings.get().idle_unload_seconds <= 0:
         return
     global _watchdog_started
@@ -348,13 +352,20 @@ def start_idle_watchdog(busy: Callable[[], bool]) -> None:
         if _watchdog_started:
             return
         _watchdog_started = True
+        generation = _watchdog_generation
     threading.Thread(
-        target=_idle_watchdog_loop, args=(busy,), daemon=True, name="idle-unload"
+        target=_idle_watchdog_loop,
+        args=(busy, generation),
+        daemon=True,
+        name="idle-unload",
     ).start()
 
 
-def _idle_watchdog_loop(busy: Callable[[], bool]) -> None:
-    while True:
+def _idle_watchdog_loop(busy: Callable[[], bool], generation: int) -> None:
+    # A reset() bumps _watchdog_generation: a parked thread from an earlier
+    # generation exits here on its next wake instead of unloading later
+    # tests' singletons under a stale busy closure.
+    while generation == _watchdog_generation:
         timeout = settings.get().idle_unload_seconds
         if timeout <= 0:
             time.sleep(5.0)  # knob off: park cheap, re-read next cycle
@@ -399,6 +410,7 @@ def reset() -> None:
     would just trigger one more lazy-load (see warm-keep tests)."""
     global _embedder, _embedder_loads, _reranker, _reranker_loads
     global _warmup_event, _warmup_planned, _warmup_failed, _last_activity
+    global _watchdog_started, _watchdog_generation
     with _lock:
         _embedder = None
         _embedder_loads = 0
@@ -408,3 +420,7 @@ def reset() -> None:
         _warmup_planned = False
         _warmup_failed = False
         _last_activity = time.monotonic()
+        # #401: parked threads exit on their next wake (generation bump);
+        # clearing the flag alone would double-spawn.
+        _watchdog_started = False
+        _watchdog_generation += 1
