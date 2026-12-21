@@ -54,8 +54,29 @@ AXIOM_PROCESSOR_WORK_ROOT=/tmp/axiom_processor_work
 AXIOM_PROCESSOR_ALLOWED_SOURCE_ROOTS=/path/to/zotero/storage
 AXIOM_PROCESSOR_MAX_CONCURRENT_JOBS=1
 AXIOM_PROCESSOR_COMPUTE=reference   # or "real"
+AXIOM_WORKER_IDLE_UNLOAD_SECS=0      # #401: 0/off default; e.g. 600 frees the query stack after 10 quiet minutes
 ALLOW_REFERENCE_FALLBACK=1           # compute=real opt-out: degrade to the reference stub on a broken real environment (WARNING logged, processor metadata marked reference_fallback: true); never set in normal operation
 ```
+
+### Idle unload (#401)
+
+With `AXIOM_WORKER_IDLE_UNLOAD_SECS=N` (N > 0) a daemon watchdog drops the
+resident query models (bge-m3 embedder + reranker) and flushes the CUDA/MPS
+cache once the worker has been quiet for N seconds — the process stays alive,
+no restart, no supervisor. The next `/v1/embed` or `/v1/rerank` lazy-reloads
+(~30 s cold on the real backend; that first-load latency shows in the log).
+Use case: carrier-style shared GPUs where idle workers must not pin VRAM.
+
+Mixed-mode policy (local ingest + local rerank on one GPU): the idle window
+counts only QUIET time. Every `/v1/process` submission and every terminal job
+event restart the timer, and while any job is `accepted`/`running` the unload
+never fires — a busy ingest wave never unloads the query stack mid-wave. The
+quiet window opens at the wave's end, not at its start.
+
+Default `0` = off: no watchdog thread exists at all, deployments without the
+env var behave exactly as before. `/v1/capabilities` → `idle_unload` exposes
+the knob state, the actual per-model load state, and `idle_seconds` since the
+last activity, so operators can verify the mechanism without GPU introspection.
 
 ## Tests
 
