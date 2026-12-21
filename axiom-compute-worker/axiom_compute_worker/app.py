@@ -77,6 +77,10 @@ async def lifespan(app: FastAPI):
     # ticks expired results away per AXIOM_PROCESSOR_RESULT_RETENTION.
     _scheduler().start()
     _ensure_prune_timer()
+    # #401: the idle-unload watchdog (no-op parking loop until
+    # AXIOM_WORKER_IDLE_UNLOAD_SECS is set). Late-bound busy: resolves the
+    # live store per check, so it follows test-rebuilt stores too.
+    query_service.start_idle_watchdog(busy=lambda: _store_impl().busy())
     yield
     # No shutdown teardown: the warm singletons are process-lifetime by design.
 
@@ -206,6 +210,10 @@ def _capabilities() -> Capabilities:
         roles=list(WORKER_ROLES),
         instance=socket.gethostname(),
         deprecations=deprecations.counts(),
+        # #401 idle-unload observability: knob state, actual per-model load
+        # state, and seconds since the last activity mark — operators verify
+        # the mechanism from outside without GPU introspection.
+        idle_unload=query_service.idle_status(),
     )
 
 
@@ -609,6 +617,10 @@ def _run_compute(runtime: JobRuntime) -> None:
         _store_impl().set_error(
             job, "INTERNAL_ERROR", str(exc), retryable=True, stage="convert"
         )
+    finally:
+        # #401: a terminal job event is activity — the idle window starts at
+        # the WAVE's end, so a following job never hits a mid-wave unload.
+        query_service._touch()
 
 
 # --- endpoints -----------------------------------------------------------
@@ -701,6 +713,9 @@ def _adopt_requested_job_id(job: Job, requested_id: str) -> str | None:
 
 @app.post("/v1/process", status_code=202)
 def process(body: ProcessRequest) -> dict[str, Any]:
+    # #401: an incoming /v1/process is activity — the idle timer restarts
+    # (anti-thrash: a chain-poll wave must not meet an unloading worker).
+    query_service._touch()
     # Plain def (not async): source validation may download tens of MB
     # synchronously — the event loop must never block on it.
     store = _store_impl()
@@ -908,6 +923,8 @@ def job_artifact(job_id: str, artifact_ref: str) -> Response:
 def job_cancel(job_id: str) -> dict[str, Any]:
     store = _store_impl()
     job = store.get(job_id)
+    # #401: a cancel is activity — the idle timer restarts (a cancel → eviction resubmit must not meet an unloaded stack).
+    query_service._touch()
     if job is None:
         raise HTTPException(status_code=404, detail=f"unknown job {job_id}")
 
@@ -1000,6 +1017,10 @@ def embed_queries(body: EmbedRequest) -> EmbedResponse:
             f"{len(body.texts)} texts exceed the limit {limit}",
         )
 
+    # #401: activity ONLY after every guard cleared — a guard-rejected
+    # junk request must not pin VRAM (unlike /v1/process, which touches
+    # pre-validation by design — see its comment there).
+    query_service._touch()
     sparse_maps = None
     embedder = query_service.get_query_embedder()
     try:
@@ -1073,6 +1094,10 @@ def rerank_texts(body: RerankRequest) -> RerankResponse:
         )
     if body.top_n < 1:
         raise _query_reject("RERANK_TOP_N_INVALID", "top_n must be >= 1")
+
+    # #401: same placement as /v1/embed — activity only after every guard
+    # cleared (a guard-rejected junk request must not pin VRAM).
+    query_service._touch()
 
     # Archive semantics: top_n slices the ranking (results[:top_n]) — a
     # top_n above len(texts) returns everything instead of 422ing the

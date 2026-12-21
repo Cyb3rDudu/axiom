@@ -193,5 +193,21 @@ func TestLiveGoldenCapabilities(t *testing.T) {
 	if code := httpJSON(t, "GET", runnerBase()+"/v1/capabilities", nil, &caps); code != 200 {
 		t.Fatalf("capabilities status %d", code)
 	}
+	// #401 (additive): only idle_seconds inside the idle_unload dict is
+	// nondeterministic (a live-varying float) — it can never be byte-
+	// pinned in a frozen fixture (the golden-baseline determinism
+	// self-check would fail run over run). Mask exactly that member so
+	// the golden keeps witnessing the additive envelope (enabled /
+	// timeout_seconds / per-model warm flags are byte-stable); when the
+	// key is absent entirely (frozen runners predate #401) this is a
+	// no-op. Mechanism-wise this follows health's readiness masking (F05)
+	// — unconditionally, because idle_seconds varies in every mode. The
+	// masked member is witnessed by the runner's own suite
+	// (tests/test_idle_unload.py::test_capabilities_expose_idle_state).
+	if iu, ok := caps["idle_unload"].(map[string]any); ok {
+		delete(iu, "idle_seconds")
+	} else {
+		delete(caps, "idle_unload") // wrong-typed defensive: never golden a surprise shape
+	}
 	goldenCompare(t, "capabilities.json", caps)
 }

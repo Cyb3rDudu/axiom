@@ -1,10 +1,13 @@
 """Processor runner configuration (env-driven, loopback-first).
 
-All env vars use the ``AXIOM_PROCESSOR_`` prefix (work order §11).
+All env vars use the ``AXIOM_PROCESSOR_`` prefix (work order §11); the one
+deliberate exception is #401's ``AXIOM_WORKER_IDLE_UNLOAD_SECS`` (name
+mandated by the #401 DoD).
 """
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,6 +64,14 @@ class Settings:
     # with bounded exponential backoff before being counted as lost.
     image_caption_retries: int = 3
     image_caption_backoff_base_seconds: float = 1.0
+    # #401 idle unload: after this many quiet seconds (no embed/rerank/job
+    # activity, no warmup in flight) the resident query models (embedder +
+    # reranker) are dropped and the device cache flushed; the process stays
+    # alive and the next request lazy-reloads, paying the cold model load
+    # (tens of seconds, backend-dependent — accepted per #401). Default
+    # 0 = off — existing deployments (christine, halo) keep today's
+    # behavior until the env is set.
+    idle_unload_seconds: float = 0.0
 
     @property
     def bind(self) -> tuple[str, int]:
@@ -93,6 +104,14 @@ def _env_roots(name: str) -> tuple[str, ...]:
     if not raw:
         return ()
     return tuple(p for p in raw.split(os.pathsep) if p)
+
+
+def _env_idle_secs(name: str, default: float) -> float:
+    """#401 knob parse: nan/inf/negative/garbage clamp to 0 (off) — an
+    operator typo must disable the idle unload, never wedge the watchdog
+    at a bogus timeout."""
+    v = _env_float(name, default)
+    return v if math.isfinite(v) and v > 0 else 0.0
 
 
 # DM07 #316 — the compute worker is credential-free by contract: it
@@ -130,7 +149,8 @@ def assert_credential_free_env() -> None:
             "credential variables present in the compute-worker environment: "
             + ", ".join(present)
             + " — the worker is credential-free by contract (#316); feed only "
-            "AXIOM_PROCESSOR_* vars (see config.py). Values are never printed: "
+            "AXIOM_PROCESSOR_* vars — and the #401 AXIOM_WORKER_IDLE_UNLOAD_SECS "
+            "knob — (see config.py). Values are never printed: "
             "remove the variables from the worker's service environment."
         )
 
@@ -172,6 +192,7 @@ def load_settings() -> Settings:
         image_caption_backoff_base_seconds=_env_float(
             "AXIOM_PROCESSOR_IMAGE_CAPTION_BACKOFF_SECONDS", 1.0
         ),
+        idle_unload_seconds=_env_idle_secs("AXIOM_WORKER_IDLE_UNLOAD_SECS", 0.0),
     )
 
 

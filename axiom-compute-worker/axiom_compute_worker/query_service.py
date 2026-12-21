@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
+from collections.abc import Callable
 from typing import Any, Protocol
 
 from . import DENSE_EMBEDDING_DIM, DENSE_EMBEDDING_MODEL, RERANKER_MODEL
@@ -27,6 +29,14 @@ _embedder: Any | None = None
 _embedder_loads = 0
 _reranker: Any | None = None
 _reranker_loads = 0
+
+# #401 idle unload: the activity mark. Monotonic (immune to clock jumps);
+# set by every query endpoint and the job lifecycle (one _touch() line
+# each — no middleware). Plain GIL-atomic read/write, no lock (same
+# rationale as warmup_status below).
+_last_activity = time.monotonic()
+_watchdog_started = False
+_watchdog_generation = 0
 
 # #216 cold-start warmup: preload both query models at startup so the first
 # real embed/rerank request is already warm. state one per process:
@@ -181,6 +191,11 @@ def _warmup_worker() -> None:
         _warmup_failed = True
         log.exception("query model warmup failed — first request will lazy-load")
     finally:
+        # #401: the preload itself is activity — a ~90 s warmup must not
+        # burn most of the idle window, or the freshly warmed stack is
+        # unloaded at the first watchdog tick with the log claiming
+        # "idle 600s" (review round: warmup clock reset).
+        _touch()
         _warmup_event.set()
 
 
@@ -247,6 +262,162 @@ def get_query_reranker() -> QueryRerankerLike:
     return _reranker
 
 
+def drop_query_reranker(reason: str) -> None:
+    """#401: pendant to drop_query_embedder — drop the warm reranker so
+    the next request lazy-reloads (idle unload; the #266 failure path
+    stays embedder-side). Load counters keep counting — the reload shows
+    up in stats() as evidence."""
+    global _reranker
+    with _lock:
+        if _reranker is not None:
+            log.warning(
+                "query reranker dropped (%s) — next request lazy-reloads", reason
+            )
+            _reranker = None
+
+
+# --- #401 idle unload -------------------------------------------------------
+
+
+def _touch() -> None:
+    """Mark query/job activity "now": every query endpoint (embed/rerank)
+    and the job lifecycle (process accept, job terminal) call this — the
+    idle watchdog's window restarts from here. One line per call site,
+    no middleware."""
+    global _last_activity
+    _last_activity = time.monotonic()
+
+
+def idle_unload_due(
+    timeout: float, busy: Callable[[], bool], *, now: float | None = None
+) -> tuple[bool, float]:
+    """#401 watchdog predicate: the query stack is unloadable iff
+    (a) quiet (no embed/rerank/job activity) for >= timeout seconds,
+    (b) no job is accepted/running (anti-thrash: an active ingest wave is
+    activity, Ziel 5), and (c) no warmup is in flight. Returns
+    (due, idle_seconds). ``now`` is injectable for fake-clock tests."""
+    n = time.monotonic() if now is None else now
+    idle = n - _last_activity
+    if idle < timeout:
+        return False, idle
+    if busy():
+        return False, idle
+    if _warmup_planned and not _warmup_event.is_set():
+        return False, idle
+    return True, idle
+
+
+def _flush_device_cache() -> None:
+    """Best-effort CUDA/MPS cache flush for the unload path (#401): the
+    singleton drop releases the python objects, but the torch allocator
+    hands VRAM back only via empty_cache (compute_core.devices, cuda and
+    mps branches). Reference/hermetic envs have no torch — the import
+    failure degrades to a no-op, the drop alone stands."""
+    try:
+        from .compute_core.devices import empty_cache
+    except ImportError:
+        return
+    empty_cache()
+
+
+def _unload_query_models(idle: float, timeout: float) -> None:
+    """#401: drop both query singletons + flush the device cache; the
+    process stays alive. The first request after an unload pays the cold
+    model load (tens of seconds, backend-dependent; accepted per #401,
+    the lazy-load path already handles it). The two drops lock
+    individually; a concurrent lazy-load interleaving between them is
+    harmless (that request reloads, the next idle cycle drops again —
+    idempotent, no deadlock on _lock)."""
+    drop_query_embedder(f"idle {idle:.1f}s >= {timeout:g}s")
+    drop_query_reranker(f"idle {idle:.1f}s >= {timeout:g}s")
+    try:
+        _flush_device_cache()
+    except Exception:  # the weights are already dropped; the flush is best-effort
+        log.exception("device cache flush after idle unload failed")
+    log.info(
+        "query models idle-unloaded after %.1fs quiet (timeout %gs) — "
+        "process alive, next request lazy-reloads",
+        idle,
+        timeout,
+    )
+
+
+def start_idle_watchdog(busy: Callable[[], bool]) -> None:
+    """#401: start the single idle-unload watchdog thread (daemon). No-op
+    while the knob is 0 — existing deployments (christine, halo) get NO
+    new thread until AXIOM_WORKER_IDLE_UNLOAD_SECS is set (DoD: default
+    off = unchanged behavior). The busy callable is resolved per check
+    (late-bound), so it follows the live store even when tests rebuild
+    it. Idempotent: one thread per process; the loop re-reads the timeout
+    each cycle and parks cheaply if the knob ever reads 0. reset() (tests)
+    bumps the generation — the parked thread exits on its next wake, so a
+    later test never shares a watchdog holding a stale busy closure."""
+    if settings.get().idle_unload_seconds <= 0:
+        return
+    global _watchdog_started
+    with _lock:
+        if _watchdog_started:
+            return
+        _watchdog_started = True
+        generation = _watchdog_generation
+    try:
+        threading.Thread(
+            target=_idle_watchdog_loop,
+            args=(busy, generation),
+            daemon=True,
+            name="idle-unload",
+        ).start()
+    except Exception:
+        # A failed spawn must not disable the watchdog for the whole
+        # process lifetime (the flag would block every later start), and
+        # must not take the server down — the knob is an optimization.
+        with _lock:
+            _watchdog_started = False
+        log.exception("idle-unload watchdog thread failed to start")
+
+
+def _idle_watchdog_loop(busy: Callable[[], bool], generation: int) -> None:
+    # A reset() bumps _watchdog_generation: a parked thread from an earlier
+    # generation exits here on its next wake instead of unloading later
+    # tests' singletons under a stale busy closure.
+    while generation == _watchdog_generation:
+        timeout = settings.get().idle_unload_seconds
+        if timeout <= 0:
+            # knob off: park cheap, re-read next cycle. 1 s (not 5) so a
+            # generation bump (reset) is noticed within one short wait —
+            # the park branch is effectively test-only (production knobs
+            # are static), the shorter cycle costs nothing real.
+            time.sleep(1.0)
+            continue
+        time.sleep(min(5.0, max(0.05, timeout / 10.0)))
+        if generation != _watchdog_generation:
+            # A reset() landed mid-sleep: this thread is stale — never
+            # evaluate (let alone unload) with the old generation's busy
+            # closure and an aged clock (review round: post-sleep recheck).
+            continue
+        try:
+            due, idle = idle_unload_due(timeout, busy)
+            if due and (_embedder is not None or _reranker is not None):
+                _unload_query_models(idle, timeout)
+        except Exception:  # a broken cycle must not kill the watchdog
+            log.exception("idle-unload watchdog cycle failed — continuing")
+
+
+def idle_status() -> dict[str, Any]:
+    """#401 observability for /v1/capabilities: knob state, the ACTUAL
+    per-model load state (not a declared capability), and seconds since
+    the last activity mark. Lock-free plain reads — GIL-atomic; see
+    warmup_status for the same rationale."""
+    timeout = settings.get().idle_unload_seconds
+    return {
+        "enabled": timeout > 0,
+        "timeout_seconds": timeout,
+        "idle_seconds": round(time.monotonic() - _last_activity, 3),
+        "embedder_warm": _embedder is not None,
+        "reranker_warm": _reranker is not None,
+    }
+
+
 def stats() -> dict[str, Any]:
     """Load counters + warm flags: warm-keep evidence for tests and ops."""
     with _lock:
@@ -262,7 +433,8 @@ def reset() -> None:
     """Drop singletons + warmup state. Tests only — in production a reset
     would just trigger one more lazy-load (see warm-keep tests)."""
     global _embedder, _embedder_loads, _reranker, _reranker_loads
-    global _warmup_event, _warmup_planned, _warmup_failed
+    global _warmup_event, _warmup_planned, _warmup_failed, _last_activity
+    global _watchdog_started, _watchdog_generation
     with _lock:
         _embedder = None
         _embedder_loads = 0
@@ -271,3 +443,8 @@ def reset() -> None:
         _warmup_event = threading.Event()
         _warmup_planned = False
         _warmup_failed = False
+        _last_activity = time.monotonic()
+        # #401: parked threads exit on their next wake (generation bump);
+        # clearing the flag alone would double-spawn.
+        _watchdog_started = False
+        _watchdog_generation += 1

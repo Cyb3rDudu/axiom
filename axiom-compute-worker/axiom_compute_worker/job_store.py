@@ -332,6 +332,15 @@ class JobStore:
                 return job
             return None
 
+    def busy(self) -> bool:
+        """#401 anti-thrash for the idle unload: True while any job is
+        accepted or running — an active ingest wave is activity, the query
+        stack is never unloaded mid-wave."""
+        with self._lock:
+            return any(
+                j.status in ("running", "accepted") for j in self._jobs.values()
+            )
+
     def remove_work(self, job_id: str) -> None:
         """Remove a job's temporary compute output, keeping the job record so
         a repeated ack stays idempotent."""
