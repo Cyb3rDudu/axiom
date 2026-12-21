@@ -7,6 +7,7 @@ mandated by the #401 DoD).
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -105,6 +106,14 @@ def _env_roots(name: str) -> tuple[str, ...]:
     return tuple(p for p in raw.split(os.pathsep) if p)
 
 
+def _env_idle_secs(name: str, default: float) -> float:
+    """#401 knob parse: nan/inf/negative/garbage clamp to 0 (off) — an
+    operator typo must disable the idle unload, never wedge the watchdog
+    at a bogus timeout."""
+    v = _env_float(name, default)
+    return v if math.isfinite(v) and v > 0 else 0.0
+
+
 # DM07 #316 — the compute worker is credential-free by contract: it
 # talks HTTP only (runner.py performs no database access). A worker
 # environment that carries one of the KNOWN credential variable names
@@ -183,13 +192,7 @@ def load_settings() -> Settings:
         image_caption_backoff_base_seconds=_env_float(
             "AXIOM_PROCESSOR_IMAGE_CAPTION_BACKOFF_SECONDS", 1.0
         ),
-        idle_unload_seconds=(
-            # clamp garbage/negative/nan/inf to off — an operator typo must
-            # disable the knob, never wedge the watchdog at a bogus timeout
-            (lambda v: v if v > 0 and v != float("inf") else 0.0)(
-                _env_float("AXIOM_WORKER_IDLE_UNLOAD_SECS", 0.0)
-            )
-        ),
+        idle_unload_seconds=_env_idle_secs("AXIOM_WORKER_IDLE_UNLOAD_SECS", 0.0),
     )
 
 

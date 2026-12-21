@@ -18,6 +18,7 @@ tiny timeout (no 10-minute sleeps anywhere in this file). Run with:
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 
@@ -540,7 +541,7 @@ def test_watchdog_spawn_failure_is_recoverable(tmp_path, monkeypatch):
         while not _alive_watchdogs() and time.monotonic() < deadline:
             time.sleep(0.02)
         # >= 1, not == 1: an earlier test's parked thread may need up to
-        # one 5 s park window to notice its stale generation — the
+        # one 1 s park window to notice its stale generation — the
         # exactly-one invariant is pinned by the generation test with its
         # own hygiene wait.
         assert _alive_watchdogs(), "retry after spawn failure must spawn"
@@ -549,7 +550,7 @@ def test_watchdog_spawn_failure_is_recoverable(tmp_path, monkeypatch):
         settings.set(old)
 
 
-def test_unload_survives_flush_failure(client, monkeypatch):
+def test_unload_survives_flush_failure(client, monkeypatch, caplog):
     """HARDENING PIN (review round 3): a raising empty_cache must not
     swallow the unload — the weights are already dropped and the summary
     line still emits. Remove the try/except around _flush_device_cache
@@ -561,9 +562,60 @@ def test_unload_survives_flush_failure(client, monkeypatch):
     monkeypatch.setattr(query_service, "_flush_device_cache", _boom)
     assert query_service.get_query_embedder() is not None
     assert query_service.get_query_reranker() is not None
-    query_service._unload_query_models(TIMEOUT, TIMEOUT)  # must not raise
+    with caplog.at_level(logging.INFO, logger="axiom_compute_worker.query_service"):
+        query_service._unload_query_models(TIMEOUT, TIMEOUT)  # must not raise
     st = query_service.stats()
-    assert st["embedder_warm"] is False and st["reranker_warm"] is False
+    assert st["embedder_warm"] is False
+    assert st["reranker_warm"] is False
+    # The operator summary line still emits despite the flush failure.
+    assert any(
+        "query models idle-unloaded after" in r.message
+        and "process alive, next request lazy-reloads" in r.message
+        for r in caplog.records
+    ), "the unload summary log line must survive a flush failure"
+
+
+def test_stale_generation_mid_sleep_never_unloads(tmp_path):
+    """HARDENING PIN (review round 4, the one unpinned branch): a
+    generation bump landing MID-SLEEP must stop the stale thread before
+    it evaluates — it must never unload with its old busy closure and an
+    aged clock. Remove the post-sleep generation recheck in
+    _idle_watchdog_loop and this test MUST fail (the stale thread wakes,
+    sees due=True under busy=False, drops both models).
+
+    Knob 1.0 → 0.1 s cycles: the bump below lands with ~10x margin inside
+    the thread's first sleep window."""
+    old = settings.get()
+    settings.set(Settings(work_root=tmp_path / "work", idle_unload_seconds=1.0))
+    try:
+        query_service.reset()
+        deadline = time.monotonic() + 3.0
+        while _alive_watchdogs() and time.monotonic() < deadline:
+            time.sleep(0.02)  # hygiene: no stale threads from earlier tests
+
+        query_service.start_idle_watchdog(busy=lambda: False)
+        query_service.get_query_embedder()
+        query_service.get_query_reranker()
+        # Overdue clock, THEN the generation bump — the reviewer's exact
+        # repro shape: reset() is NOT used (it would clear the singletons);
+        # the bump alone must retire the sleeping thread.
+        query_service._last_activity = time.monotonic() - 10.0
+        query_service._watchdog_generation += 1
+
+        # The stale thread wakes (≤ one 0.1 s cycle), rechecks, exits —
+        # without acting. Give it several cycles, then require warmth.
+        deadline = time.monotonic() + 1.0
+        while _alive_watchdogs() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not _alive_watchdogs(), "stale thread should have exited"
+        st = query_service.stats()
+        assert st["embedder_warm"] is True, (
+            "stale-generation thread must never unload the models"
+        )
+        assert st["reranker_warm"] is True
+    finally:
+        query_service.reset()
+        settings.set(old)
 
 
 def test_watchdog_busy_wiring_keeps_models_warm(tmp_path, monkeypatch):

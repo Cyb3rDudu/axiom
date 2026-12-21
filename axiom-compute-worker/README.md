@@ -69,11 +69,13 @@ first-load latency shows in the log). Use case: carrier-style shared GPUs
 where idle workers must not pin VRAM.
 
 Mixed-mode policy (local ingest + local rerank on one GPU): the idle window
-counts only QUIET time. Query requests, `/v1/process` submissions (even ones
-later rejected by source validation), job cancels and terminal compute
-events restart the timer, and while any job is `accepted`/`running` the
-unload never fires — a busy ingest wave never unloads the query stack
-mid-wave. The quiet window opens at the wave's end, not at its start.
+counts only QUIET time. Validated query requests (guard-rejected requests
+do NOT count — a junk flood must not pin VRAM), `/v1/process` submissions
+(even ones later rejected by source validation — the wave-start soft
+mark), job cancels and terminal compute events restart the timer, and
+while any job is `accepted`/`running` the unload never fires — a busy
+ingest wave never unloads the query stack mid-wave. The quiet window
+opens at the wave's end, not at its start.
 
 Default `0` = off: no watchdog thread exists at all, deployments without the
 env var behave exactly as before. `/v1/capabilities` → `idle_unload` exposes
