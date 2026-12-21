@@ -177,9 +177,12 @@ removed.
 | `AXIOM_PROCESSOR_IMAGE_CAPTION_BACKOFF_SECONDS` | `1.0` | #387 exponential backoff base for caption retries (`base * 2^attempt`, capped at 10 s). |
 | `AXIOM_PROCESSOR_EPUBCHECK_CMD` | auto | #220 EPUB preflight: external epubcheck command (BSD-3, JSON mode) for the `/v1/pdf/preflight` EPUB branch. Empty/auto = `epubcheck` on PATH; when absent the gate degrades honestly to the built-in light checks (zip/OPF/spine, DRM, text-layer) and reports `epubcheck: not_available`. Deliberately NOT bundled into the runner artifact — the conda-pack artifact must not gain a Java runtime (#208). |
 | `AXIOM_PROCESSOR_RERANK_MAX_TEXTS` | `64` | Hard cap for `/v1/rerank` candidate count. |
+| `AXIOM_WORKER_IDLE_UNLOAD_SECS` | `0` | #401 idle unload: after this many quiet seconds (no embed/rerank/job activity, no warmup in flight) the runner drops its resident query models (bge-m3 embedder + reranker) and flushes the CUDA/MPS cache; the process stays alive and the next request lazy-reloads (first request pays the cold model load — tens of seconds, backend-dependent). `0` = off, no watchdog thread exists. Mixed-mode policy: `/v1/process` submissions, cancels and terminal compute events count as activity, and an `accepted`/`running` job blocks the unload entirely — a busy ingest wave never unloads mid-wave. **Do not enable on dispatcher-claimed runners until #402** (readiness gate reads the unloaded state as "warming" and defers claims). Deliberately the one non-`AXIOM_PROCESSOR_` name (mandated by the #401 DoD); details: `axiom-compute-worker/README.md` § Idle unload. |
 
 > The runner reads its variables under a shared processor prefix in
-> `config.py`; each is listed above by its full name.
+> `config.py`; each is listed above by its full name. The one deliberate
+> exception is #401's `AXIOM_WORKER_IDLE_UNLOAD_SECS` (name mandated by
+> the #401 DoD) — see its row above.
 
 | `AXIOM_CONFIG_PATH` | `~/.axiom/config.sqlite` | Location of the persistent runtime configuration file (F13 #307). Unset/absent = the env-only bootstrap (the container path — nothing is created). |
 

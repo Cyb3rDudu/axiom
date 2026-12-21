@@ -1000,6 +1000,9 @@ def embed_queries(body: EmbedRequest) -> EmbedResponse:
     # warm (no ~90s cold load in-band). No-op when no warmup is in scope.
     query_service.await_warmup()
     # #401: the request itself is activity — the idle timer restarts.
+    # Placed AFTER the guards: only a request that clears validation
+    # counts as query activity (unlike /v1/process, which touches
+    # pre-validation — see its comment there).
     query_service._touch()
     s = settings.get()
     cap = s.max_query_texts
@@ -1078,7 +1081,8 @@ def rerank_texts(body: RerankRequest) -> RerankResponse:
     # #216: same as /v1/embed — block on the background preload so the first
     # real rerank is warm.
     query_service.await_warmup()
-    # #401: the request itself is activity — the idle timer restarts.
+    # #401: same placement as /v1/embed — activity only after validation
+    # (a guard-rejected junk request must not pin VRAM).
     query_service._touch()
     s = settings.get()
     if not body.query.strip():
